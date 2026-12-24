@@ -61,5 +61,6 @@ job "hello-world" {
         }
       }
     }
+    shutdown_delay = "5s"
   }
 }
