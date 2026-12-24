@@ -3,8 +3,10 @@ FROM caddy:builder AS builder
 WORKDIR /src
 RUN xcaddy build --with github.com/caddy-dns/acmedns
 
-FROM ubuntu:noble
-# xxx switch to debian:bookworm
+FROM debian:trixie
+
+# https://releases.hashicorp.com/nomad-driver-podman/
+ENV NOMAD_DRIVER_VERSION="0.6.6"
 
 ENV FQDN="hostname-default"
 
@@ -39,7 +41,7 @@ EXPOSE 80 443
 RUN apt-get -yqq update  && \
     apt-get -yqq --no-install-recommends install  \
     zsh  sudo  rsync  dnsutils  supervisor  curl  wget  iproute2  \
-    apt-transport-https  ca-certificates  software-properties-common  gpg-agent  \
+    apt-transport-https  ca-certificates  gpg-agent  lsb-release  procps  \
     podman  unzip \
     # only needed for CERTS_SELF_SIGNED:
     libnss3-tools \
@@ -55,7 +57,7 @@ RUN apt-get -yqq update  && \
     # make it so we can `nomad run` with jobs specifying `podman` driver
     mkdir -p /opt/nomad/data/plugins && \
     cd       /opt/nomad/data/plugins && \
-    wget -qO driver.zip https://releases.hashicorp.com/nomad-driver-podman/0.5.2/nomad-driver-podman_0.5.2_linux_amd64.zip && \
+    wget -qO driver.zip https://releases.hashicorp.com/nomad-driver-podman/${NOMAD_DRIVER_VERSION}/nomad-driver-podman_${NOMAD_DRIVER_VERSION}_linux_$(dpkg --print-architecture).zip && \
     unzip -qq driver.zip && \
     rm        driver.zip && \
     # workaround focal-era bug after ~70 deploys (and thus 70 "veth" interfaces)
