@@ -17,7 +17,7 @@ echo '
 name = "'$NAMESPACE'"
 description = "'$NAMESPACE' only access"
 capabilities {
-  enabled_task_drivers   = ["docker", "podman", "raw_exec"]
+  enabled_task_drivers   = ["docker", "podman"]
   disabled_task_drivers  = []
 }
 meta {

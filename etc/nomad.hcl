@@ -24,9 +24,10 @@ plugin "nomad-driver-podman" {
   }
 }
 
-plugin "raw_exec" {
-  config {
-    enabled = true
+client {
+  options = {
+    # Only allow containers.  Otherwise other drivers, like `exec`, are on by default.
+    "driver.allowlist" = "podman"
   }
 }
 

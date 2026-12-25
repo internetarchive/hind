@@ -15,6 +15,12 @@ namespace "'$NAMESPACE'" {
   name         = "'$NAMESPACE'-deploy"
   policy       = "read"
   capabilities = ["submit-job", "dispatch-job", "read-logs"]
+  variables {
+    # write-only, so deploys can set secrets, but the token can not be used to read them
+    path "nomad/jobs/*" {
+      capabilities = ["write"]
+    }
+  }
 } ' |tee $FI
 
 # Apply the policy
