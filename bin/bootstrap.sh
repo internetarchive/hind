@@ -43,10 +43,11 @@ else
   pkill -SIGQUIT nomad
   sleep 5
 
-
-  consul keygen                                  |tr -d '^\n' | podman -r secret create HIND_C -
-  nomad operator gossip keyring generate         |tr -d '^\n' | podman -r secret create HIND_N -
-  grep -F 'Secret ID' /tmp/bootstrap |cut -f2- -d= |tr -d ' ' | podman -r secret create NOMAD_TOKEN -
+  {
+    consul keygen                                  |tr -d '^\n' | podman -r secret create HIND_C -
+    nomad operator gossip keyring generate         |tr -d '^\n' | podman -r secret create HIND_N -
+    grep -F 'Secret ID' /tmp/bootstrap |cut -f2- -d= |tr -d ' ' | podman -r secret create NOMAD_TOKEN -
+  } >/dev/null
 
   rm -f /tmp/*
 
