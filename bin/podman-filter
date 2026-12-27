@@ -35,7 +35,8 @@ ENDPOINTS = [re.compile(e) for e in (
   r'POST /libpod/containers/create',
   rf'DELETE /libpod/containers/{ID}',
   rf'GET /libpod/exec/{ID}/json',
-  rf'POST /libpod/exec/{ID}/(resize|start)',
+  rf'POST /libpod/exec/{ID}/resize',
+  rf'POST /exec/{ID}/start', # (the only one that isn't in `/libpod`)
   r'GET /libpod/images/[^?]+/json',
   r'POST /libpod/images/pull',
   rf'GET /libpod/networks/{ID}/exists',
@@ -417,10 +418,9 @@ class Filter:
         raise Refuse('privileged exec')
 
     # Have podman close its connection after answering, so each request is on its own connection
-    # (and gets checked).  `nomad alloc exec` "upgrades" its connection, so leave that as is.
-    if not re.fullmatch(rf'/libpod/exec/{ID}/start', path):
-      headers = [h for h in headers if h.split(':')[0].strip().lower() not in ('connection', 'upgrade')]
-      headers.append('Connection: close')
+    # (and gets checked).  `nomad alloc exec` still gets to stream both ways.
+    headers = [h for h in headers if h.split(':')[0].strip().lower() not in ('connection', 'upgrade')]
+    headers.append('Connection: close')
     return '\r\n'.join([lines[0], *headers, '', '']).encode('latin1') + body
 
   async def handle(self, reader, writer):

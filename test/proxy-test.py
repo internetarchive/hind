@@ -42,7 +42,7 @@ def podman(conn):
 
   if line.startswith('POST') and line.split()[1].endswith('/start') and '/exec/' in line:
     # `nomad alloc exec`: becomes a two-way stream
-    conn.sendall(b'HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n')
+    conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.raw-stream\r\n\r\n')
     while chunk := conn.recv(65536): conn.sendall(b'echo:' + chunk)
     return conn.close()
 
@@ -134,17 +134,29 @@ try:
   wait_for_start()
   ok('only root can use the socket', os.stat(f'{TMP}/filter.sock').st_mode & 0o077 == 0)
 
-  # what nomad needs
-  allowed('ping', request('GET /v1.0.0/libpod/_ping'))
-  allowed('stats', request('GET /v1.0.0/libpod/containers/abc/stats?stream=false'))
-  allowed('pull', request('POST /v1.0.0/libpod/images/pull?reference=docker.io%2Fcaddy'))
-  allowed('delete', request('DELETE /v1.0.0/libpod/containers/abc?force=true'))
+  # Everything the driver does, besides `create`, `exec` and `images/load` (which we don't allow).  From:
+  #   https://github.com/hashicorp/nomad-driver-podman/tree/v0.6.6/api
+  for line in ('GET /libpod/_ping', 'GET /v1.0.0/libpod/info',
+               'GET /v1.0.0/libpod/containers/http-f19f5c6a/json',
+               'GET /v1.0.0/libpod/containers/abc/logs?follow=true&since=1&stdout=true&stderr=true',
+               'GET /v1.0.0/libpod/containers/abc/stats?stream=false',
+               'POST /v1.0.0/libpod/containers/abc/kill?signal=SIGTERM',
+               'POST /v1.0.0/libpod/containers/abc/start',
+               'POST /v1.0.0/libpod/containers/abc/stop?timeout=5&ignore=true',
+               'POST /v1.0.0/libpod/containers/abc/wait?condition=running&condition=exited',
+               'DELETE /v1.0.0/libpod/containers/abc?force=true&volumes=true',
+               'GET /v1.0.0/libpod/exec/abc/json', 'POST /v1.0.0/libpod/exec/abc/resize?h=24&w=80',
+               'GET /v1.0.0/libpod/images/ghcr.io/internetarchive/hello-js:main/json',
+               'POST /v1.0.0/libpod/images/pull?reference=docker.io%2Fcaddy&tlsVerify=true',
+               'GET /v4.0.0/libpod/networks/podman/exists'):
+    allowed(f'driver: {line}', request(line))
   allowed('exec', request('POST /v1.0.0/libpod/containers/abc/exec', {'Cmd': ['sh'], 'Privileged': False}))
 
   # other ways to make containers, change images, etc.
   for line in ('POST /v1.0.0/libpod/images/load', 'POST /v1.0.0/libpod/build', 'POST /v1.0.0/libpod/pods/create',
                'POST /v1.0.0/libpod/play/kube', 'POST /v1.0.0/libpod/images/abc/tag?repo=x', 'POST /v1.0.0/libpod/volumes/create',
-               'POST /v1.41/containers/create', 'POST /containers/create', 'POST /v1.0.0/libpod/commit?container=abc',
+               'POST /v1.41/containers/create', 'POST /containers/create', 'POST /containers/abc/exec', 'GET /exec/abc/json',
+               'POST /v1.0.0/libpod/commit?container=abc',
                'PUT /v1.0.0/libpod/containers/abc/archive?path=/', 'POST /v1.0.0/libpod/containers/x/../create',
                'GET /v1.0.0/libpod/images/../secrets/x/json', 'POST /v1.0.0/libpod/containers/%63reate', 'POST /v1.0.0//libpod/containers/create', 'GET /'):
     refused(f'not allowed: {line}', request(line, {}))
@@ -181,9 +193,10 @@ try:
 
   # `nomad alloc exec`
   conn = connect()
-  conn.sendall(b'POST /v1.0.0/libpod/exec/abc/start HTTP/1.1\r\nHost: d\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n')
+  conn.sendall(b'POST /exec/abc/start HTTP/1.1\r\nHost: u\r\nContent-Type: application/json\r\n' +
+               b'Content-Length: 16\r\n\r\n{"Detach":false}')
   reply = conn.recv(65536)
-  ok('exec upgrades', b'101 UPGRADED' in reply, reply)
+  ok('exec starts', b'200 OK' in reply, reply)
   for text in (b'ls\n', b'exit\n'):
     conn.sendall(text)
     reply = conn.recv(65536)
