@@ -51,7 +51,7 @@ HARMLESS = set('''
 
 # These get looked at by `check()`, below.  Any other setting is refused.
 CHECKED = set('''
-  cap_add cgroupns idmappings image ipcns log_configuration mounts netns pidns privileged
+  cap_add cgroup_parent cgroupns idmappings image ipcns log_configuration mounts netns pidns privileged
   resource_limits userns utsns
 '''.split())
 
@@ -277,6 +277,9 @@ def check(spec, images, policy, args):
     if key not in HARMLESS and key not in CHECKED and is_set(val): bad.append(key)
 
   if is_set(spec.get('privileged')): bad.append('privileged')
+
+  # the driver always asks for this, when the VM uses systemd & cgroups v2
+  if (spec.get('cgroup_parent') or '') not in ('', 'nomad.slice'): bad.append('cgroup_parent')
 
   caps = [c for c in map(cap_name, spec.get('cap_add') or []) if c not in policy.capabilities]
   if caps: bad.append(f'cap_add: {", ".join(caps)}')

@@ -55,6 +55,7 @@ def job(mounts=(), name='www-app', task='http', **settings):
                'com.hashicorp.nomad.task_name': task},
     'log_configuration': {'driver': 'k8s-file', 'path': f'{TMP}/alloc/{ALLOC}/alloc/logs/.http.stdout.fifo'},
     'pidns': {}, 'utsns': {}, 'ipcns': {}, 'userns': {}, 'cgroupns': {}, 'netns': {'nsmode': 'bridge'},
+    'cgroup_parent': 'nomad.slice',
     'resource_limits': {'memory': {'limit': 314572800}, 'cpu': {'shares': 100}}, 'oom_score_adj': 0,
     'mounts': [bind(f'{TMP}/alloc/{ALLOC}/alloc', '/alloc'), bind(f'{TASK}/local', '/local'),
                bind(f'{TASK}/secrets', '/secrets'), *mounts],
@@ -87,6 +88,8 @@ expect('named network', job(Networks={'no-egress': {}}))
 expect('same job network', job(netns={'nsmode': 'container', 'value': f'db-{ALLOC}'}))
 expect('userns auto', job(userns={'nsmode': 'auto'}, idmappings={'AutoUserNs': True}))
 expect('log tag', job(log_configuration={'driver': 'journald', 'options': {'tag': 'x'}}))
+
+expect('cgroups v1', job(cgroup_parent=''))
 
 # /pv
 expect('pv', job([bind(f'{TMP}/pv/www-app', '/pv')]))
