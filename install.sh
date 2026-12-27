@@ -101,6 +101,17 @@ fi
   mkdir -p -m777 $PV/CERTS
   mkdir -p -m777 /opt/nomad/data/alloc
 
+  # Start an empty policy file, for admins to add to.  Only root can be able to write to it.
+  if [ $HOST_UNAME != Darwin ] && [ ! -e $PV/.hind/policy.toml ]; then
+    mkdir -p  $PV/.hind
+    chmod 755 $PV/.hind
+    echo '# Extra things that jobs can do in this cluster, on top of the default policy.
+# Changes take effect right away.  Keep this file only writable by root.
+# See: https://github.com/internetarchive/hind#what-jobs-are-allowed-to-do
+' >       $PV/.hind/policy.toml
+    chmod 644 $PV/.hind/policy.toml
+  fi
+
   (
     # any proxy info *should be* set already in /etc/containers/registries.conf
     unset  HTTPS_PROXY  HTTP_PROXY  https_proxy  http_proxy

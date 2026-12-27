@@ -135,11 +135,7 @@ This makes it much harder for a job to take over your VM(s), eg: if someone stea
 [bin/podman-filter](bin/podman-filter) checks each container before `podman` creates it, and refuses things like `privileged`, or mounting VM paths other than its own project's `/pv/[GROUP]-[PROJECT]` and `/pv/[GROUP]-[PROJECT]-[CONTAINER NAME]`.
 
 - [etc/policy.toml](etc/policy.toml) is the default policy.
-- To allow more, make a file `/pv/.hind/policy.toml`.  If your VMs share `/pv`, they'll all use it.  It *adds* to the default policy.  Changes take effect right away - no restarts needed.  Only root can be able to write to it, so make it like this:
-```sh
-sudo install -d -m 755 /pv/.hind
-sudo install -m 644 policy.toml /pv/.hind/
-```
+- To allow more, edit `/pv/.hind/policy.toml` on the VM, as root (`install.sh` starts an empty one).  If your VMs share `/pv`, they'll all use it.  It *adds* to the default policy.  Changes take effect right away - no restarts needed.  It gets ignored if anyone besides root can write to it.
 - Example:
 ```toml
 # any job can do these

@@ -336,7 +336,10 @@ class Filter:
     self.policy_error = None
 
   async def get_policy(self):
-    """ If someone makes a typo in a policy file (or NFS is stuck), keep using the last good one """
+    """
+    If someone makes a typo in a policy file (or NFS is stuck), keep using the last good one.
+    If there isn't one yet, use just the default policy.
+    """
     try:
       # (in a thread, so that a stuck /pv can't also block logs, stats, etc. of running containers)
       policy = await asyncio.wait_for(asyncio.to_thread(Policy, self.args.policy), 5)
@@ -347,9 +350,9 @@ class Filter:
     except (OSError, ValueError) as e:
       why = str(e) or 'timed out reading policy'
       if why != self.policy_error:
-        log(f'BAD POLICY, {"using prior version" if self.policy else "refusing everything"}: {why}')
+        log(f'BAD POLICY, using {"prior version" if self.policy else "just the default"}: {why}')
       self.policy_error = why
-    if not self.policy: raise Refuse(f'bad policy: {self.policy_error}')
+      if not self.policy: self.policy = Policy(self.args.policy[:1])
     return self.policy
 
   async def image_names(self, image):
@@ -482,10 +485,7 @@ async def main():
     return
 
   filt = Filter(args)
-  try:
-    await filt.get_policy()
-  except Refuse:
-    pass # (already logged)
+  await filt.get_policy()
 
   os.umask(0o077)
   os.makedirs(os.path.dirname(args.listen), exist_ok=True)

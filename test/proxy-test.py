@@ -114,17 +114,24 @@ def refused(what, result, why=''):
   ok(what, status == 403 and not got and 'refused by hind policy' in answer and why in answer, (status, answer, got))
 
 
-threading.Thread(target=listen, daemon=True).start()
-with open(LOG, 'w', encoding='utf8') as log_file:
-  proc = subprocess.Popen([ # pylint: disable=consider-using-with
+def start_filter():
+  if os.path.exists(LOG): os.unlink(LOG)
+  with open(LOG, 'w', encoding='utf8') as log_file: return subprocess.Popen([
     sys.executable, '-I', f'{HIND}/bin/podman-filter', '--listen', f'{TMP}/filter.sock', '--podman', f'{TMP}/podman.sock',
     '--policy', f'{TMP}/policy.toml', EXTRA, '--pv', PV, '--alloc-dir', f'{TMP}/alloc',
   ], stdout=log_file, stderr=log_file)
 
-try:
+
+def wait_for_start():
   for _ in range(100):
     if logged('listening on'): break
     time.sleep(.1)
+
+
+threading.Thread(target=listen, daemon=True).start()
+proc = start_filter()
+try:
+  wait_for_start()
   ok('only root can use the socket', os.stat(f'{TMP}/filter.sock').st_mode & 0o077 == 0)
 
   # what nomad needs
@@ -223,6 +230,21 @@ try:
 
   ok('still running', proc.poll() is None)
   ok('no crashes', not logged('Traceback'))
+
+  # starting with a bad policy
+  write_policy('mounts = [')
+  proc.kill()
+  proc.wait()
+  proc = start_filter()
+  wait_for_start()
+  ok('logs bad policy at start', logged('BAD POLICY, using just the default'))
+  allowed('bad policy at start: default works', create(**bind(f'{PV}/www-app')))
+  refused('bad policy at start: nothing extra', create(**games))
+  write_policy('# just comments\n')
+  allowed('only comments', create(**bind(f'{PV}/www-app')))
+  refused('only comments: nothing extra', create(**games))
+  write_policy('mounts = ["/opt/games"]')
+  allowed('policy fixed after start', create(**games))
 finally:
   proc.kill()
 

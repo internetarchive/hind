@@ -1,6 +1,6 @@
 # What jobs' containers are allowed to do to the VM.  Enforced by bin/podman-filter
 #
-# This is the default.  To allow more, make a file on the VM(s): /pv/.hind/policy.toml
+# This is the default.  To allow more, edit this file on the VM(s): /pv/.hind/policy.toml
 # It has the same settings, and *adds* to these.  Changes to it take effect right away.
 # It and its dir need to be owned by root, and only writable by root.
 #
