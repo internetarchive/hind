@@ -1,6 +1,20 @@
 on: push
 jobs:
+  # Runs before the build, since that pushes the image that clusters install from
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: internetarchive/nomad
+          path: nomad
+      - run: test/run.sh nomad/project.nomad
+
   cicd:
+    needs: test
     uses: internetarchive/cicd/.github/workflows/cicd.yml@main
     with:
       PLATFORMS: 'linux/amd64, linux/arm64'

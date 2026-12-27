@@ -1,0 +1,47 @@
+# What jobs' containers are allowed to do to the VM.  Enforced by bin/podman-filter
+#
+# This is the default.  To allow more, make a file on the VM(s): /pv/.hind/policy.toml
+# It has the same settings, and *adds* to these.  Changes to it take effect right away.
+# It and its dir need to be owned by root, and only writable by root.
+#
+# Never allowed: `privileged`, `devices`, `sysctl`, turning off apparmor/seccomp/selinux, using
+# the VM's (or another job's) process/ipc/user namespaces.
+
+# When false, containers that would be refused only get logged (see `podman logs hind`)
+enforce = true
+
+# VM paths that jobs can mount.  Add `:ro` to only allow it read-only.
+#   /dir     just that exact path
+#   /dir/*   any one subdir, but never all of /dir.  (Subdirs in /pv get created when needed).
+# Subdir names can only have: a-z 0-9 _ -
+#
+# With `/pv/*` and `/pv/[NAME]/*`, a job can only mount its own project's dirs.  Eg, for the
+# jobs `www-app` and `www-app-somebranch`:
+#   /pv/www-app         yes - `NOMAD_VAR_PERSISTENT_VOLUME` uses this, for all branches
+#   /pv/www-app-db      only its container (nomad `task`) named `db`
+#   /pv/www-av          no
+# When each branch needs its own dir (eg: for a database), use "/pv/${var.SLUG}-db" in `group.nomad`.
+# To share a dir with every job, list its exact path.
+mounts = [
+  "/pv/*",
+]
+
+# `cap_add` values
+#   ipc_lock   can keep its memory from being swapped to disk (eg: vault, for its secrets).
+#              Low risk: that memory still counts towards the job's memory limit.
+capabilities = ["ipc_lock"]
+
+# Extra things that only specific images can do.  End `name` with `/*` for all of a repo's branches.
+# These get ignored for a job that changes what the image runs, eg: `command`, `args`, `entrypoint`
+#   [[image]]
+#   name = "registry.example.com/group/project/*"
+#   host_network = true       # allows `network_mode = "host"`
+#   mounts = ["/home"]        # in addition to the `mounts` above
+
+# The `kv` task, from https://github.com/internetarchive/nomad/blob/main/project.nomad, copies
+# secrets to consul, which only listens on the VM's localhost.  So only allow that exact script.
+# If the script or image changes, `podman logs hind` will show the new values to use here.
+[[image]]
+name = "docker.io/curlimages/curl:8.24.0"
+host_network = true
+script_sha256 = "d3fa70d706a084bf3f49169afc7386a64aa30c70b4481f09a4bfef8fd2744cf2"

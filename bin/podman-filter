@@ -1,0 +1,496 @@
+#!/usr/bin/python3 -I
+"""
+Sits between nomad and podman, and refuses to create containers that could take over the VM.
+
+  nomad => podman driver => [this, listening on /run/hind/podman.sock] => /run/podman/podman.sock
+
+Every job on this VM has to come through here, no matter how it got submitted to nomad.
+
+What's allowed is in /app/etc/policy.toml - and admins can allow more in /pv/.hind/policy.toml.
+Both get reread for each new container, so changes take effect right away, on all VMs sharing /pv.
+
+Refusals go to `podman logs hind`, and to the job's events in nomad.
+
+Anything we don't know about is refused.  So when changing NOMAD_DRIVER_VERSION in the Dockerfile,
+run test/podman-filter-test.py and try some deploys, in case the driver has started sending more.
+"""
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import re
+import tomllib
+import urllib.parse
+
+# The only things nomad's podman driver needs to do.
+# Leaves out `images/load`, since a file can claim to be any image name (see `image` in the policy).
+ID = r'[A-Za-z0-9][A-Za-z0-9_.-]*'
+ENDPOINTS = [re.compile(e) for e in (
+  r'(GET|HEAD) /libpod/_ping',
+  r'GET /libpod/info',
+  rf'GET /libpod/containers/{ID}/(json|logs|stats)',
+  rf'POST /libpod/containers/{ID}/(exec|kill|start|stop|wait)',
+  r'POST /libpod/containers/create',
+  rf'DELETE /libpod/containers/{ID}',
+  rf'GET /libpod/exec/{ID}/json',
+  rf'POST /libpod/exec/{ID}/(resize|start)',
+  r'GET /libpod/images/[^?]+/json',
+  r'POST /libpod/images/pull',
+  rf'GET /libpod/networks/{ID}/exists',
+)]
+
+# `create` settings that can't affect anything outside of the container
+HARMLESS = set('''
+  Networks cap_drop command dns_option dns_search dns_server entrypoint env expose hostadd hostname
+  init labels name no_new_privileges oom_score_adj portmappings r_limits read_only_filesystem
+  shm_size static_ip static_ipv6 static_mac stdin stop_signal stop_timeout terminal timezone umask
+  user work_dir
+'''.split())
+
+# These get looked at by `check()`, below.  Any other setting is refused.
+CHECKED = set('''
+  cap_add cgroupns idmappings image ipcns log_configuration mounts netns pidns privileged
+  resource_limits userns utsns
+'''.split())
+
+MOUNT_OPTIONS = set('ro rw bind rbind private rprivate slave rslave noexec nodev nosuid z Z'.split())
+
+# env vars that could make a trusted image run something else
+RISKY_ENV = re.compile(r'LD_.*|PATH|ENV|BASH_ENV|BASH_FUNC_.*')
+# env vars our `kv` task (or nomad) sets
+SCRIPT_ENV = re.compile(r'NOMAD_[A-Za-z0-9_]*|KV_SECRETS|(no|http|https)_proxy', re.I)
+
+LABEL = 'com.hashicorp.nomad.'
+MAX_HEAD = 64 * 1024
+MAX_BODY = 16 * 1024 * 1024
+
+
+def log(msg):
+  # (keep to 1 line, no matter what a job puts in its settings)
+  print('PODMAN-FILTER', ''.join(c if c.isprintable() else '?' for c in msg)[:2000], flush=True)
+
+
+def is_set(val):
+  """ the driver sends lots of empty values, like `"pidns": {}` """
+  if isinstance(val, dict): return any(is_set(v) for v in val.values())
+  return val not in (None, '', 0, False, [])
+
+
+################################################################################################
+# policy
+
+class Policy:
+  LISTS = ('mounts', 'capabilities', 'image')
+
+  def __init__(self, files):
+    """ files after the first one are optional, and *add* to it """
+    self.enforce = True
+    self.files, self.mounts, self.capabilities, self.images = [], [], [], []
+    for n, file in enumerate(files):
+      try:
+        with open(file, 'rb') as f:
+          if n > 0:
+            only_admin_can_write(file, os.fstat(f.fileno()))
+            only_admin_can_write(os.path.dirname(file), os.lstat(os.path.dirname(file))) # not a symlink
+          conf = tomllib.load(f)
+      except FileNotFoundError:
+        if n == 0: raise
+        continue
+      self.files.append(file)
+      try:
+        self.add(conf)
+      except (TypeError, AttributeError, KeyError) as e:
+        raise ValueError(f'{file}: {e!r}') from e
+      except ValueError as e:
+        raise ValueError(f'{file}: {e}') from e
+
+  def add(self, conf):
+    unknown = set(conf) - {'enforce', *self.LISTS}
+    if unknown: raise ValueError(f'unknown setting(s): {", ".join(sorted(unknown))}')
+    for key in self.LISTS:
+      if not isinstance(conf.get(key, []), list): raise ValueError(f'`{key}` needs to be a list')
+
+    if not isinstance(conf.get('enforce', True), bool):
+      raise ValueError('`enforce` needs to be true or false')
+    self.enforce = conf.get('enforce', self.enforce)
+
+    self.mounts += map(mount_rule, conf.get('mounts', []))
+    self.capabilities += [cap_name(c) for c in conf.get('capabilities', [])]
+
+    for rule in conf.get('image', []):
+      unknown = set(rule) - {'name', 'host_network', 'mounts', 'script_sha256'}
+      if unknown: raise ValueError(f'unknown [[image]] setting(s): {", ".join(sorted(unknown))}')
+      # the trailing `/` is so `[HOST]/www/offline/*` can't match `[HOST]/www/offline-evil`
+      name = rule['name']
+      if '/' not in name or '*' in name.removesuffix('/*'): raise ValueError(f'bad image name: {name}')
+      if not isinstance(rule.get('host_network', False), bool) or not isinstance(rule.get('mounts', []), list):
+        raise ValueError(f'bad settings for image: {name}')
+      self.images.append({
+        'name': name, 'host_network': rule.get('host_network', False),
+        'mounts': [mount_rule(m) for m in rule.get('mounts', [])],
+        'script_sha256': str(rule.get('script_sha256', '')).lower(),
+      })
+
+
+def only_admin_can_write(path, stat):
+  """ Others may be able to write to /pv.  (NFS usually changes files made by root to be `nobody`'s) """
+  if stat.st_uid not in (0, 65534, os.geteuid()) or stat.st_mode & 0o022:
+    raise ValueError(f'{path} needs to be owned by root, and only writable by root')
+
+
+def mount_rule(rule):
+  path, _, mode = rule.partition(':')
+  base = path.removesuffix('/*')
+  if (mode not in ('', 'ro', 'rw') or '*' in base or not base.startswith('/') or
+      base == '/' or os.path.normpath(base) != base):
+    raise ValueError(f'bad mount: {rule}')
+  return {'path': base, 'subdirs': path.endswith('/*'), 'ro': mode == 'ro'}
+
+
+def cap_name(cap):
+  return cap.upper().removeprefix('CAP_')
+
+
+################################################################################################
+# checks
+
+def job_name(spec):
+  # The driver sets these labels *after* any that the job asked for, so they can't be faked.
+  # (A job can fake its NOMAD_JOB_NAME env var).
+  # Each run of a cron-like job is named like `[JOB]/periodic-1767139200`
+  return re.sub(r'/(periodic|dispatch)-.*', '', (spec.get('labels') or {}).get(LABEL + 'job_name', ''))
+
+
+def alloc_id(spec):
+  return (spec.get('labels') or {}).get(LABEL + 'alloc_id', '')
+
+
+def script_sha256(spec):
+  """ for a `sh -euc [SCRIPT]` command.  The script can only write to its own job's consul key """
+  command = spec.get('command') or []
+  if len(command) != 3 or command[:2] != ['sh', '-euc']: return ''
+  script = command[2].replace(f'/v1/kv/{job_name(spec)}"', '/v1/kv/[JOB]"')
+  return hashlib.sha256(script.encode()).hexdigest()
+
+
+def owns_pv(spec, path, pv):
+  """
+  Jobs are named [GROUP]-[PROJECT] or [GROUP]-[PROJECT]-[BRANCH], and can only use the PV dirs:
+    /pv/[GROUP]-[PROJECT]         or with its branch:  /pv/[GROUP]-[PROJECT]-[BRANCH]
+    /pv/[GROUP]-[PROJECT]-[TASK]                       /pv/[GROUP]-[PROJECT]-[BRANCH]-[TASK]
+  where [TASK] is the name of the container that's mounting it.
+  """
+  job, folder = job_name(spec), path.removeprefix(pv + '/').split('/')[0]
+  owners = [folder]
+  task = (spec.get('labels') or {}).get(LABEL + 'task_name')
+  if task and folder.endswith('-' + task):
+    owner = folder.removesuffix('-' + task)
+    # (needs a `-`, so that everything in the group `www` can't use the dir of the project `www/db`)
+    if '-' in owner: owners.append(owner)
+  return any(job == o or job.startswith(o + '-') for o in owners)
+
+
+def check_mount(mount, spec, rules, args):
+  """ returns (reason to refuse or None, dir to make or None) """
+  if mount.get('type') == 'tmpfs': return None, None
+
+  src = mount.get('source') or ''
+  opts = set(mount.get('options') or [])
+  if mount.get('type') != 'bind': return f'mount type: {mount.get("type")}', None
+  if opts - MOUNT_OPTIONS: return f'mount options: {src}:{",".join(sorted(opts))}', None
+
+  path = src.rstrip('/')
+  if not path.startswith('/') or os.path.normpath(path) != path: return f'mount: {src}', None
+
+  # A job can always mount files from its own allocation, eg: from an `artifact` or `template`.
+  # Follow symlinks, since the job could have made one there.
+  alloc = alloc_id(spec)
+  if re.fullmatch(r'[0-9a-f-]{36}', alloc):
+    alloc_dir = f'{args.alloc_dir}/{alloc}'
+    if path.startswith(alloc_dir + '/'):
+      if os.path.realpath(path).startswith(os.path.realpath(alloc_dir) + '/'): return None, None
+      return f'mount leaves its allocation dir: {src}', None
+
+  # When `[DIR]/*` is allowed, then [DIR] itself never is - or a container that has [DIR] could
+  # replace a subdir with a symlink to `/`, and then have a 2nd container mount that.
+  if any(rule['subdirs'] and rule['path'] == path for rule in rules):
+    return f'mount: {src} (only its subdirs are allowed)', None
+
+  for rule in rules:
+    if rule['ro'] and ('ro' not in opts or 'rw' in opts): continue
+    if not rule['subdirs']:
+      if path == rule['path']: return None, None
+      continue
+    parent, name = os.path.split(path)
+    # (this way of naming also keeps everyone out of /pv/CERTS and /pv/.hind)
+    if parent != rule['path'] or not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', name): continue
+    if path.startswith(args.pv + '/') and not owns_pv(spec, path, args.pv):
+      return f"mount: {src} (another project's or task's)", None
+    if os.path.realpath(path) != path: return f'mount is a symlink: {src}', None
+    return None, path if path.startswith(args.pv + '/') and not os.path.exists(path) else None
+
+  return f'mount: {src}{"" if "ro" in opts else " (read-write)"}', None
+
+
+def image_rules(spec, images, policy):
+  """
+  Finds the policy's rules for this image - as long as the job isn't changing what the image runs.
+  Returns (list of rules, why a rule got ignored)
+  """
+  rules, why = [], ''
+  env = spec.get('env') or {}
+  for rule in policy.images:
+    name = rule['name']
+    # `/*` means any branch and tag in the repo
+    if not any(i.startswith(name[:-1]) if name.endswith('/*') else i == name for i in images): continue
+
+    risky = [k for k in env if RISKY_ENV.fullmatch(k)]
+    # Could a mount replace the image's code?
+    odd_mounts = [
+      m.get('destination') for m in spec.get('mounts') or []
+      if m.get('destination') not in ('/alloc', '/local', '/secrets', m.get('source'))
+      and not ((m.get('destination') or '') + '/').startswith('/pv/')
+    ]
+
+    if is_set(spec.get('entrypoint')): why = 'using `entrypoint`'
+    elif risky: why = f'using env var(s): {", ".join(risky)}'
+    elif odd_mounts: why = f'using mount(s) onto: {", ".join(map(str, odd_mounts))}'
+    elif rule['script_sha256']:
+      sha = script_sha256(spec)
+      other = [k for k in env if not SCRIPT_ENV.fullmatch(k)]
+      if sha != rule['script_sha256']: why = f'using script_sha256: {sha or "none"}'
+      elif other: why = f'using env var(s): {", ".join(other)}'
+      else: rules.append(rule)
+    elif is_set(spec.get('command')): why = 'using `command` or `args`'
+    else: rules.append(rule)
+  return rules, why
+
+
+def check(spec, images, policy, args):
+  """ returns (list of reasons to refuse, list of dirs to make) """
+  bad, mkdirs = [], []
+  rules, ignored = image_rules(spec, images, policy)
+
+  for key, val in spec.items():
+    if key not in HARMLESS and key not in CHECKED and is_set(val): bad.append(key)
+
+  if is_set(spec.get('privileged')): bad.append('privileged')
+
+  caps = [c for c in map(cap_name, spec.get('cap_add') or []) if c not in policy.capabilities]
+  if caps: bad.append(f'cap_add: {", ".join(caps)}')
+
+  if is_set((spec.get('resource_limits') or {}).get('devices')): bad.append('resource_limits.devices')
+
+  # podman writes logs as root on the VM, so watch where they go
+  logs = spec.get('log_configuration') or {}
+  if (logs.get('driver') or '') not in ('', 'k8s-file', 'journald'): bad.append('log driver')
+  if set(logs.get('options') or {}) - {'tag', 'max-size'}: bad.append('log options')
+  if set(logs) - {'driver', 'path', 'options', 'size'}: bad.append('log_configuration')
+  if logs.get('path') and not os.path.realpath(logs['path']).startswith(
+      os.path.realpath(f'{args.alloc_dir}/{alloc_id(spec) or "-"}') + '/'):
+    bad.append(f'log path: {logs["path"]}')
+
+  for key in ('pidns', 'utsns', 'ipcns', 'cgroupns', 'userns', 'netns'):
+    ns = spec.get(key) or {}
+    mode, val = ns.get('nsmode') or '', ns.get('value') or ''
+    if mode == 'container' and alloc_id(spec) and val.endswith('-' + alloc_id(spec)):
+      continue # another container in the same job
+    if key == 'netns' and mode == 'host':
+      if not any(rule['host_network'] for rule in rules):
+        bad.append(f'network_mode "host" for image: {", ".join(images) or "unknown"}')
+    elif mode not in ('', 'private', 'default', *{
+      'netns': ('bridge', 'none'),
+      'ipcns': ('none', 'shareable'),
+      'userns': ('auto', 'nomap'),
+    }.get(key, ())):
+      bad.append(f'{key}: {mode} {val}'.strip())
+  if is_set(spec.get('idmappings')) and (spec.get('userns') or {}).get('nsmode') != 'auto':
+    bad.append('idmappings')
+
+  mount_rules = policy.mounts + [mount for rule in rules for mount in rule['mounts']]
+  for mount in spec.get('mounts') or []:
+    why, mkdir = check_mount(mount, spec, mount_rules, args)
+    if why: bad.append(why)
+    if mkdir: mkdirs.append(mkdir)
+
+  if bad and ignored: bad.append(f'(policy for this image was ignored, due to {ignored})')
+  return bad, mkdirs
+
+
+################################################################################################
+# proxy
+
+class Refuse(Exception):
+  pass
+
+
+class Filter:
+  def __init__(self, args):
+    self.args = args
+    self.policy = None
+    self.policy_error = None
+
+  async def get_policy(self):
+    """ If someone makes a typo in a policy file (or NFS is stuck), keep using the last good one """
+    try:
+      # (in a thread, so that a stuck /pv can't also block logs, stats, etc. of running containers)
+      policy = await asyncio.wait_for(asyncio.to_thread(Policy, self.args.policy), 5)
+      if self.policy_error: log('policy is OK again')
+      if not self.policy or self.policy.files != policy.files: log(f'using {" + ".join(policy.files)}')
+      self.policy = policy
+      self.policy_error = None
+    except (OSError, ValueError) as e:
+      why = str(e) or 'timed out reading policy'
+      if why != self.policy_error:
+        log(f'BAD POLICY, {"using prior version" if self.policy else "refusing everything"}: {why}')
+      self.policy_error = why
+    if not self.policy: raise Refuse(f'bad policy: {self.policy_error}')
+    return self.policy
+
+  async def image_names(self, image):
+    """ The driver only tells us an image's ID.  So ask podman which registry image(s) it is """
+    reader, writer = await asyncio.open_unix_connection(self.args.podman, limit=MAX_BODY)
+    try:
+      path = f'/v1.0.0/libpod/images/{urllib.parse.quote(image, safe=":")}/json'
+      writer.write(f'GET {path} HTTP/1.0\r\nHost: d\r\nConnection: close\r\n\r\n'.encode())
+      await writer.drain()
+      head, _, body = (await asyncio.wait_for(reader.read(-1), 30)).partition(b'\r\n\r\n')
+      if b' 200 ' not in head.split(b'\r\n')[0] + b' ': return []
+      info = json.loads(body)
+      return sorted({*(info.get('RepoTags') or []), *(info.get('RepoDigests') or [])})
+    finally:
+      writer.close()
+
+  async def check_create(self, body):
+    policy = await self.get_policy()
+    spec = json.loads(body)
+    images = []
+    # (every container has 3 mounts: /alloc /local /secrets)
+    if (spec.get('netns') or {}).get('nsmode') == 'host' or len(spec.get('mounts') or []) > 3:
+      images = await self.image_names(spec.get('image') or '')
+
+    bad, mkdirs = await asyncio.to_thread(check, spec, images, policy, self.args)
+    if bad:
+      msg = '; '.join(bad)
+      log(f'{"REFUSED" if policy.enforce else "WOULD REFUSE"} job "{job_name(spec)}" '
+          f'container "{spec.get("name")}": {msg}')
+      if policy.enforce: raise Refuse(msg)
+
+    for path in mkdirs:
+      # containers can run as any user
+      umask = os.umask(0)
+      try: os.makedirs(path, mode=0o777, exist_ok=True)
+      finally: os.umask(umask)
+      log(f'made {path} for job "{job_name(spec)}"')
+
+  async def request(self, reader, writer):
+    head = await reader.readuntil(b'\r\n\r\n')
+    lines = head.decode('latin1').split('\r\n')
+    method, target, _ = lines[0].split(' ')
+    path = re.sub(r'^/v[0-9.]+(?=/)', '', target.split('?')[0])
+    headers = [line for line in lines[1:] if line]
+    names = {h.split(':')[0].strip().lower(): h.partition(':')[2].strip() for h in headers}
+
+    if '/..' in path or not any(e.fullmatch(f'{method} {path}') for e in ENDPOINTS):
+      log(f'REFUSED request: {method} {path}')
+      raise Refuse(f'{method} {path}')
+
+    body = b''
+    creating = path == '/libpod/containers/create'
+    if creating or path.endswith('/exec'):
+      size = names.get('content-length', '')
+      if 'transfer-encoding' in names or not size.isdigit() or int(size) > MAX_BODY:
+        raise Refuse('unexpected request size')
+      body = await reader.readexactly(int(size))
+      if creating:
+        await self.check_create(body)
+      elif is_set(json.loads(body).get('Privileged')):
+        log(f'REFUSED privileged exec: {path}')
+        raise Refuse('privileged exec')
+
+    # Have podman close its connection after answering, so each request is on its own connection
+    # (and gets checked).  `nomad alloc exec` "upgrades" its connection, so leave that as is.
+    if not re.fullmatch(rf'/libpod/exec/{ID}/start', path):
+      headers = [h for h in headers if h.split(':')[0].strip().lower() not in ('connection', 'upgrade')]
+      headers.append('Connection: close')
+    return '\r\n'.join([lines[0], *headers, '', '']).encode('latin1') + body
+
+  async def handle(self, reader, writer):
+    up_writer = None
+    try:
+      try:
+        data = await self.request(reader, writer)
+      except asyncio.IncompleteReadError:
+        return # nomad connected, but didn't ask for anything
+      except Refuse as e:
+        return await self.refuse(writer, e)
+      except Exception as e: # pylint: disable=broad-exception-caught
+        log(f'REFUSED, due to error: {e!r}')
+        return await self.refuse(writer, repr(e))
+
+      up_reader, up_writer = await asyncio.open_unix_connection(self.args.podman)
+      up_writer.write(data)
+      await up_writer.drain()
+
+      sending = asyncio.create_task(copy(reader, up_writer))
+      try:
+        await copy(up_reader, writer)
+      finally:
+        sending.cancel()
+    except OSError as e:
+      if not up_writer: log(f'unable to reach podman: {e}')
+    finally:
+      for w in (up_writer, writer):
+        if w: w.close()
+
+  async def refuse(self, writer, why):
+    body = json.dumps({
+      'cause': 'refused by hind policy', 'message': f'refused by hind policy: {why}', 'response': 403,
+    }).encode()
+    writer.write(b'HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nConnection: close\r\n'
+                 b'Content-Length: %d\r\n\r\n%s' % (len(body), body))
+    await writer.drain()
+
+
+async def copy(reader, writer):
+  try:
+    while data := await reader.read(65536):
+      writer.write(data)
+      await writer.drain()
+    if writer.can_write_eof(): writer.write_eof()
+  except OSError:
+    pass
+
+
+async def main():
+  opts = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+  opts.add_argument('--listen', default='/run/hind/podman.sock')
+  opts.add_argument('--podman', default='/run/podman/podman.sock')
+  opts.add_argument('--policy', nargs='+', default=['/app/etc/policy.toml', '/pv/.hind/policy.toml'])
+  opts.add_argument('--alloc-dir', default='/opt/nomad/data/alloc')
+  opts.add_argument('--pv', default='/pv')
+  opts.add_argument('--check', action='store_true', help='just check the policy files are OK')
+  args = opts.parse_args()
+
+  if args.check:
+    print(json.dumps(vars(Policy(args.policy)), indent=2))
+    return
+
+  filt = Filter(args)
+  try:
+    await filt.get_policy()
+  except Refuse:
+    pass # (already logged)
+
+  os.umask(0o077)
+  os.makedirs(os.path.dirname(args.listen), exist_ok=True)
+  if os.path.lexists(args.listen): os.unlink(args.listen)
+  server = await asyncio.start_unix_server(filt.handle, args.listen, limit=MAX_HEAD, backlog=1024)
+  log(f'listening on {args.listen}')
+  async with server: await server.serve_forever()
+
+
+if __name__ == '__main__':
+  asyncio.run(main())

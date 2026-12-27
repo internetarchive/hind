@@ -57,13 +57,6 @@ client {
   # https://github.com/hashicorp/nomad/issues/11046
   cpu_total_compute = 1000
 }' >> $NOMAD_HCL
-
-    echo '
-plugin "nomad-driver-podman" {
-  config {
-    socket_path = "unix:///run/podman/podman.sock" # xxx check if works *and better* w/ non-mac too
-  }
-}' >> $NOMAD_HCL
   fi
 
 fi

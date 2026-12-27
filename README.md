@@ -130,6 +130,33 @@ curl -sS https://internetarchive.github.io/hind/install.sh | sudo sh -s -- -e ON
   - other command line arguments to pass on to the main container's `podman run` invocation.
 
 
+## What jobs are allowed to do
+This makes it much harder for a job to take over your VM(s), eg: if someone steals a `NOMAD_TOKEN`.
+[bin/podman-filter](bin/podman-filter) checks each container before `podman` creates it, and refuses things like `privileged`, or mounting VM paths other than its own project's `/pv/[GROUP]-[PROJECT]` and `/pv/[GROUP]-[PROJECT]-[CONTAINER NAME]`.
+
+- [etc/policy.toml](etc/policy.toml) is the default policy.
+- To allow more, make a file `/pv/.hind/policy.toml`.  If your VMs share `/pv`, they'll all use it.  It *adds* to the default policy.  Changes take effect right away - no restarts needed.  Only root can be able to write to it, so make it like this:
+```sh
+sudo install -d -m 755 /pv/.hind
+sudo install -m 644 policy.toml /pv/.hind/
+```
+- Example:
+```toml
+# any job can do these
+mounts       = ["/opt/games:ro"]
+capabilities = ["sys_nice"]
+
+# only this repo's images can do these
+[[image]]
+name         = "registry.example.com/group/project/*"
+host_network = true
+mounts       = ["/home"]
+```
+- To see what's been refused: `sudo podman logs hind 2>&1 |grep PODMAN-FILTER`
+- To check for typos: `sudo podman exec hind /app/bin/podman-filter --check`
+- To see what your current jobs would need: [bin/audit.sh](bin/audit.sh)
+
+
 ## GUI, Monitoring, Interacting
 - see [nomad repo README.md](https://gitlab.com/internetarchive/nomad/-/blob/master/README.md) for lots of ways to work with your deploys.  There you can find details on how to check a deploy's status and logs, `ssh` into it, customized deploys, and more.
 - You can setup an `ssh` tunnel thru your VM so that you can see `consul` in a browser, eg:
